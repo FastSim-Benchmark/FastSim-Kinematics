@@ -31,6 +31,54 @@ def test_captured_lock_changes_fk_without_rebuilding(model):
     assert not model.apply_locks({"shoulder": np.pi / 2})
 
 
+def test_shared_weights_control_redundant_joint_allocation(tmp_path):
+    path = tmp_path / "redundant.urdf"
+    path.write_text('''<robot name="redundant"><link name="root"/><link name="a"/><link name="tool"/>
+      <joint name="a" type="prismatic"><parent link="root"/><child link="a"/>
+      <axis xyz="1 0 0"/><limit lower="-1" upper="1"/></joint>
+      <joint name="b" type="prismatic"><parent link="a"/><child link="tool"/>
+      <axis xyz="1 0 0"/><limit lower="-1" upper="1"/></joint></robot>''')
+    model = CapturedKinematics(path, ("a", "b"), {})
+    for weights in ({"a": 1.0, "b": 20.0}, {"a": 20.0, "b": 1.0}):
+        model.configure(active=("a", "b"), locks={}, weights=weights)
+        solution, success = model.compute_inverse_kinematics(
+            frame_name="tool", target_position=np.array([0.2, 0, 0]),
+            target_orientation=np.array([1, 0, 0, 0]), warm_start=np.zeros(2),
+            position_tolerance=1e-5, orientation_tolerance=1e-5,
+        )
+        assert success
+        assert solution.sum() == pytest.approx(0.2, abs=1e-5)
+        assert solution[0] / solution[1] == pytest.approx(weights["b"] / weights["a"], rel=0.01)
+
+
+def test_layout_switch_keeps_parsed_topology_and_updates_mimics(model):
+    edges, paths = model.edges, model.paths
+    model.configure(active=("shoulder",), locks={"elbow": 0.4}, weights={"shoulder": 7.0})
+    assert model.get_joint_names() == ["shoulder"]
+    assert model.weights == {"shoulder": 7.0}
+    _, rotation = model.compute_forward_kinematics("finger", [0.3])
+    np.testing.assert_allclose(rotation, model.rotation(np.array([0, 0, 1]), 0.5), atol=1e-12)
+    model.configure(active=("elbow",), locks={"shoulder": 0.0})
+    assert model.edges is edges and model.paths is paths
+    np.testing.assert_allclose(model.compute_forward_kinematics("tool", [0])[0], [2, 0, 0])
+
+
+@pytest.mark.parametrize("case", ["partition", "coordinate", "weight", "extra_weight"])
+def test_invalid_layout_switch_preserves_previous_state(model, case):
+    arguments = dict(active=("shoulder",), locks={"elbow": 0.1}, weights={"shoulder": 1.0})
+    if case == "partition":
+        arguments["locks"] = {}
+    elif case == "coordinate":
+        arguments["locks"] = {"elbow": 9.0}
+    elif case == "weight":
+        arguments["weights"] = {"shoulder": float("nan")}
+    else:
+        arguments["weights"]["elbow"] = 1.0
+    with pytest.raises(ValueError):
+        model.configure(**arguments)
+    assert model.active == ("elbow",) and model.locks == {"shoulder": 0.0}
+
+
 def test_mimic_uses_captured_leader_and_jacobian_matches_difference(model):
     model.apply_locks({"shoulder": 0.8})
     _, rotation = model.compute_forward_kinematics("finger", [0.2])

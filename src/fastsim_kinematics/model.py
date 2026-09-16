@@ -7,6 +7,7 @@ c-space time parameterization, whose limits do not depend on fixed transforms.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -21,11 +22,18 @@ class CapturedKinematics:
         active: tuple[str, ...],
         locks: dict[str, float],
         np: Any = numpy_module,
+        *,
+        weights: dict[str, float] | None = None,
+        fixed_coordinates: bool = False,
     ) -> None:
         self.np = np
         root = ET.parse(urdf).getroot()
         self.active = active
         self.locks = dict(locks)
+        if type(fixed_coordinates) is not bool:
+            raise TypeError("fixed_coordinates must be a bool")
+        self.fixed_coordinates = fixed_coordinates
+        self.held_positions: dict[str, float] = {}
         if not active or len(set(active)) != len(active):
             raise ValueError("active joint names must be nonempty and unique")
         self.links = tuple(link.attrib["name"] for link in root.findall("link"))
@@ -115,6 +123,53 @@ class CapturedKinematics:
             if cursor not in self.bounds:
                 raise ValueError("mimic leader must resolve to an independent joint")
         self.apply_locks(locks)
+        self.configure(active=active, locks=locks, weights=weights)
+
+    def configure(
+        self, *, active: tuple[str, ...], locks: dict[str, float], weights: dict[str, float] | None = None,
+    ) -> None:
+        """Switch coordinates and motion preferences using the already parsed URDF.
+
+        The active/locked partition must cover every independent joint. Weights
+        penalize squared joint displacement in SI coordinates; larger weights
+        prefer less motion. They do not depend on a speed limit.
+        """
+        active = tuple(active)
+        if self.fixed_coordinates and active != self.active:
+            raise ValueError("fixed coordinate names and order cannot change")
+        if not active or len(set(active)) != len(active):
+            raise ValueError("active joint names must be nonempty and unique")
+        if set(active) & set(locks) or set(active) | set(locks) != set(self.bounds):
+            raise ValueError("active and captured locks must cover the independent URDF joints")
+        for name, value in locks.items():
+            if (isinstance(value, bool) or not self.np.isfinite(value)
+                    or not self.bounds[name][0] <= value <= self.bounds[name][1]):
+                raise ValueError(f"invalid locked coordinate: {name}")
+        weights = {name: 1.0 for name in active} if weights is None else dict(weights)
+        if set(weights) != set(active) or any(
+            isinstance(value, bool) or not self.np.isfinite(value) or value <= 0 for value in weights.values()
+        ):
+            raise ValueError("weights must supply a finite positive value for every active joint")
+        self.active, self.locks = active, dict(locks)
+        self.weights = weights
+        self.held_positions = {}
+        self.seeds = []
+
+    def set_held_positions(self, positions: Mapping[str, float]) -> None:
+        """Replace motion holds without removing coordinates or changing FK.
+
+        Values are captured by the caller once at the motion boundary. An empty
+        mapping releases all motion holds. Invalid updates preserve prior state.
+        """
+        positions = dict(positions)
+        if set(positions) - set(self.active):
+            raise ValueError("held positions must name model coordinates")
+        for name, value in positions.items():
+            if (isinstance(value, bool) or not self.np.isfinite(value)
+                    or not self.bounds[name][0] <= value <= self.bounds[name][1]):
+                raise ValueError(f"invalid held coordinate: {name}")
+        self.held_positions = positions
+        self.seeds = []
 
     def rotation(self, axis: Any, angle: float) -> Any:
         np = self.np
@@ -235,36 +290,75 @@ class CapturedKinematics:
         position_tolerance: float | None,
         orientation_tolerance: float | None,
     ) -> tuple[Any, bool]:
+        return self.compute_multi_frame_inverse_kinematics(
+            targets={frame_name: (target_position, target_orientation)}, warm_start=warm_start,
+            position_tolerance=position_tolerance, orientation_tolerance=orientation_tolerance,
+        )
+
+    def compute_multi_frame_inverse_kinematics(
+        self, *, targets: Mapping[str, tuple[Any, Any]], warm_start: Any,
+        position_tolerance: float | None = None, orientation_tolerance: float | None = None,
+    ) -> tuple[Any, bool]:
+        """Solve simultaneous named frame poses in one fixed coordinate space.
+
+        Each value contains a position and wxyz quaternion in the configured
+        base's world frame. Omitted frames are unconstrained, not held in place.
+        All returned coordinates obey position bounds and captured motion holds.
+        """
         np = self.np
-        target_r = self.quaternion_rotation(target_orientation)
-        target_position = np.asarray(target_position, dtype=float)
-        if target_position.shape != (3,) or not np.all(np.isfinite(target_position)):
-            raise ValueError("IK target position must be a finite three-vector")
+        if not targets or set(targets) - set(self.paths):
+            raise ValueError("IK requires nonempty targets on known frames")
+        prepared = []
+        for frame, (position, orientation) in targets.items():
+            position = np.asarray(position, dtype=float)
+            if position.shape != (3,) or not np.all(np.isfinite(position)):
+                raise ValueError("IK target position must be a finite three-vector")
+            prepared.append((frame, position, self.quaternion_rotation(orientation)))
         for tolerance in (position_tolerance, orientation_tolerance):
             if tolerance is not None and (not np.isfinite(tolerance) or tolerance <= 0):
                 raise ValueError("IK tolerances must be finite and positive")
         lower = np.asarray([self.bounds[n][0] for n in self.active])
         upper = np.asarray([self.bounds[n][1] for n in self.active])
+        inverse_weights = np.asarray([1.0 / self.weights[name] for name in self.active])
+        for name, value in self.held_positions.items():
+            index = self.active.index(name)
+            lower[index] = upper[index] = value
+            inverse_weights[index] = 0.0
         ptol = min(position_tolerance or 1.0e-3, 1.0e-5)
         rtol = min(orientation_tolerance or 1.0e-2, 1.0e-4)
-        best, best_cost = np.asarray(warm_start).copy(), np.inf
+        warm_start = np.asarray(warm_start, dtype=float)
+        if warm_start.shape != (len(self.active),) or not np.all(np.isfinite(warm_start)):
+            raise ValueError("IK warm start must contain finite ordered model coordinates")
+        best, best_cost = np.clip(warm_start, lower, upper), np.inf
+
+        def residual(q: Any) -> tuple[Any, Any, bool]:
+            errors, jacobians, accepted = [], [], True
+            for frame, position, rotation in prepared:
+                p, r, jac = self._fk(frame, q)
+                error = np.concatenate((position - p, self.rotation_error(rotation @ r.T)))
+                accepted = accepted and np.linalg.norm(error[:3]) <= ptol and np.linalg.norm(error[3:]) <= rtol
+                errors.append(error)
+                jacobians.append(jac)
+            return np.concatenate(errors), np.vstack(jacobians), bool(accepted)
+
         for seed in [warm_start, *self.seeds[:3]]:
             q = np.clip(np.asarray(seed, dtype=float), lower, upper)
             for _ in range(160):
-                p, r, jac = self._fk(frame_name, q)
-                error = np.concatenate((target_position - p, self.rotation_error(target_r @ r.T)))
+                error, jac, accepted = residual(q)
                 cost = float(error @ error)
                 if cost < best_cost:
                     best, best_cost = q.copy(), cost
-                if np.linalg.norm(error[:3]) <= ptol and np.linalg.norm(error[3:]) <= rtol:
+                if accepted:
                     return q, True
-                delta = jac.T @ np.linalg.solve(jac @ jac.T + 1.0e-5 * np.eye(6), error)
+                weighted_transpose = inverse_weights[:, None] * jac.T
+                delta = weighted_transpose @ np.linalg.solve(
+                    jac @ weighted_transpose + 1.0e-5 * np.eye(len(error)), error,
+                )
                 delta *= min(1.0, 0.2 / max(float(np.max(np.abs(delta))), 1.0e-12))
                 improved = False
                 for factor in (1.0, 0.5, 0.25, 0.125, 0.0625):
                     candidate = np.clip(q + factor * delta, lower, upper)
-                    cp, cr, _ = self._fk(frame_name, candidate)
-                    ce = np.concatenate((target_position - cp, self.rotation_error(target_r @ cr.T)))
+                    ce, _, _ = residual(candidate)
                     if ce @ ce < cost:
                         q, improved = candidate, True
                         break
@@ -288,33 +382,61 @@ class CapturedKinematics:
         Return None if any waypoint is unreachable or the bounded sample budget
         is exceeded. This geometric path has no timing or collision guarantee.
         """
+        return self.multi_frame_cartesian_path(
+            start=start, start_poses={frame_name: (start_position, start_orientation)},
+            goal_poses={frame_name: (goal_position, goal_orientation)}, max_waypoints=max_waypoints,
+        )
+
+    def multi_frame_cartesian_path(
+        self, *, start: Any, start_poses: Mapping[str, tuple[Any, Any]],
+        goal_poses: Mapping[str, tuple[Any, Any]], max_waypoints: int = 4096,
+    ) -> Any:
+        """Interpolate all named frame poses together and solve each waypoint jointly.
+
+        Every frame uses the same path progress. Joint holds remain constant;
+        this geometric path has no timing or collision guarantee.
+        """
         np = self.np
-        qa, qb = np.asarray(start_orientation, dtype=float), np.asarray(goal_orientation, dtype=float)
-        self.quaternion_rotation(qa)
-        self.quaternion_rotation(qb)
-        qa, qb = qa / np.linalg.norm(qa), qb / np.linalg.norm(qb)
-        dot = float(qa @ qb)
-        if dot < 0:
-            qb, dot = -qb, -dot
-        angle = float(np.arccos(min(1.0, dot)))
-        a, b = np.asarray(start_position, dtype=float), np.asarray(goal_position, dtype=float)
-        if a.shape != (3,) or b.shape != (3,) or not np.all(np.isfinite([a, b])):
-            raise ValueError("Cartesian endpoints must be finite three-vectors")
-        count = max(2, int(np.ceil(np.linalg.norm(b - a) / 0.005)), int(np.ceil(2 * angle / 0.025)))
+        if not goal_poses or set(start_poses) != set(goal_poses) or set(goal_poses) - set(self.paths):
+            raise ValueError("Cartesian endpoints must name the same nonempty set of known frames")
+        if type(max_waypoints) is not int or max_waypoints < 2:
+            raise ValueError("max_waypoints must be an integer at least two")
+        start = np.asarray(start, dtype=float)
+        if start.shape != (len(self.active),) or not np.all(np.isfinite(start)):
+            raise ValueError("Cartesian start must contain finite ordered model coordinates")
+        if any(start[self.active.index(name)] != value for name, value in self.held_positions.items()):
+            raise ValueError("Cartesian start violates captured joint holds")
+        prepared, count = {}, 2
+        for frame, (goal_position, goal_orientation) in goal_poses.items():
+            start_position, start_orientation = start_poses[frame]
+            qa, qb = np.asarray(start_orientation, dtype=float), np.asarray(goal_orientation, dtype=float)
+            self.quaternion_rotation(qa)
+            self.quaternion_rotation(qb)
+            qa, qb = qa / np.linalg.norm(qa), qb / np.linalg.norm(qb)
+            dot = float(qa @ qb)
+            if dot < 0:
+                qb, dot = -qb, -dot
+            angle = float(np.arccos(min(1.0, dot)))
+            a, b = np.asarray(start_position, dtype=float), np.asarray(goal_position, dtype=float)
+            if a.shape != (3,) or b.shape != (3,) or not np.all(np.isfinite([a, b])):
+                raise ValueError("Cartesian endpoints must be finite three-vectors")
+            count = max(count, int(np.ceil(np.linalg.norm(b - a) / 0.005)), int(np.ceil(2 * angle / 0.025)))
+            prepared[frame] = (a, b, qa, qb, angle)
         if count + 1 > max_waypoints:
             return None
-        waypoints = [np.asarray(start, dtype=float)]
+        waypoints = [start.copy()]
         for index in range(1, count + 1):
             alpha = index / count
-            quaternion = (
-                ((1 - alpha) * qa + alpha * qb)
-                if angle < 1.0e-7
-                else (np.sin((1 - alpha) * angle) * qa + np.sin(alpha * angle) * qb) / np.sin(angle)
-            )
-            solution, success = self.compute_inverse_kinematics(
-                frame_name=frame_name,
-                target_position=(1 - alpha) * a + alpha * b,
-                target_orientation=quaternion,
+            targets = {}
+            for frame, (a, b, qa, qb, angle) in prepared.items():
+                quaternion = (
+                    ((1 - alpha) * qa + alpha * qb)
+                    if angle < 1.0e-7
+                    else (np.sin((1 - alpha) * angle) * qa + np.sin(alpha * angle) * qb) / np.sin(angle)
+                )
+                targets[frame] = ((1 - alpha) * a + alpha * b, quaternion)
+            solution, success = self.compute_multi_frame_inverse_kinematics(
+                targets=targets,
                 warm_start=waypoints[-1],
                 position_tolerance=1.0e-5,
                 orientation_tolerance=1.0e-4,
