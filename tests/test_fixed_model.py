@@ -23,6 +23,67 @@ def pose(x, y):
     return ([x, y, 0], [1, 0, 0, 0])
 
 
+@pytest.mark.parametrize("direction", [-1., 1.])
+def test_bound_coordinate_cannot_absorb_step_from_feasible_redundant_joint(tmp_path, direction):
+    path = tmp_path / "redundant.urdf"
+    lower, upper = (-1., 0.) if direction > 0 else (0., 1.)
+    path.write_text(f'''<robot name="redundant"><link name="root"/><link name="middle"/><link name="tool"/>
+      <joint name="at_bound" type="prismatic"><parent link="root"/><child link="middle"/>
+        <axis xyz="1 0 0"/><limit lower="{lower}" upper="{upper}"/></joint>
+      <joint name="available" type="prismatic"><parent link="middle"/><child link="tool"/>
+        <axis xyz="1 0 0"/><limit lower="-1" upper="1"/></joint></robot>''')
+    kin = CapturedKinematics(path, ("at_bound", "available"), {}, fixed_coordinates=True,
+                             weights={"at_bound": 1., "available": 100.})
+    q, success = kin.compute_multi_frame_inverse_kinematics(
+        targets={"tool": pose(direction * .1, 0)}, warm_start=np.zeros(2))
+    assert success
+    assert lower <= q[0] <= upper
+    assert -1 <= q[1] <= 1
+    np.testing.assert_allclose(kin.compute_forward_kinematics("tool", q)[0], [direction * .1, 0, 0], atol=1e-5)
+
+
+def test_motion_bounds_constrain_ik_and_restore_without_rebuilding(dual):
+    tree = dual.edges
+    dual.set_motion_constraints(held_positions={"base": 0, "left": 0},
+                                position_bounds={"right": (-.2, .2)})
+    q, success = dual.compute_multi_frame_inverse_kinematics(
+        targets={"right": pose(.4, -1)}, warm_start=np.zeros(3))
+    assert not success and -.2 <= q[2] <= .2
+    dual.set_held_positions({"base": 0, "left": 0})
+    assert dual.effective_bounds["right"] == (-.2, .2)
+    with pytest.raises(ValueError, match="effective position bounds"):
+        dual.multi_frame_cartesian_path(start=[0, 0, .3],
+            start_poses={"right": pose(.3, -1)}, goal_poses={"right": pose(.1, -1)})
+    # FK describes measured state even when it is outside the planning interval.
+    assert dual.compute_forward_kinematics("right", [0, 0, .3])[0][0] == pytest.approx(.3)
+    dual.set_motion_constraints(held_positions={"base": 0, "left": 0}, position_bounds={})
+    q, success = dual.compute_multi_frame_inverse_kinematics(
+        targets={"right": pose(.4, -1)}, warm_start=np.zeros(3))
+    assert success and q[2] == pytest.approx(.4, abs=1e-5)
+    assert dual.edges is tree
+
+
+@pytest.mark.parametrize("bounds,holds", [
+    ({"missing": (0, 1)}, {}), ({"right": (.3, .2)}, {}),
+    ({"right": (2, 3)}, {}), ({"right": (0, float("nan"))}, {}),
+    ({"right": (False, 1)}, {}), ({"right": (0, .2)}, {"right": .3}),
+])
+def test_invalid_motion_bounds_update_is_atomic(dual, bounds, holds):
+    dual.set_motion_constraints(held_positions={"base": .1}, position_bounds={"right": (-.2, .2)})
+    before = dual.held_positions.copy(), dual.effective_bounds
+    with pytest.raises(ValueError):
+        dual.set_motion_constraints(held_positions=holds, position_bounds=bounds)
+    assert (dual.held_positions, dual.effective_bounds) == before
+
+
+def test_motion_bounds_intersect_construction_and_snapshot_is_not_mutable(dual):
+    dual.set_motion_constraints(held_positions={}, position_bounds={"right": (-2, .2)})
+    assert dual.effective_bounds["right"] == (-1, .2)
+    snapshot = dual.effective_bounds
+    snapshot["right"] = (-100, 100)
+    assert dual.effective_bounds["right"] == (-1, .2)
+
+
 def test_single_and_joint_ee_targets_keep_model_and_full_joint_order(dual):
     paths, edges = dual.paths, dual.edges
     for targets, holds in (

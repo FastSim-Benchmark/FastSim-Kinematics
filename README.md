@@ -15,6 +15,16 @@ replaces motion holds without removing coordinates; `{}` releases them. FK still
 reports the supplied measured state. IK enforces the holds, and Cartesian paths
 reject a start that conflicts with them. Invalid updates preserve the old holds.
 
+`set_motion_constraints(held_positions=..., position_bounds=...)` atomically
+replaces holds and per-motion position intervals. Bounds intersect the URDF
+construction bounds; empty bounds restore them. IK and Cartesian paths use the
+same effective intervals, exposed as a detached `effective_bounds` snapshot.
+Unknown coordinates, invalid intervals, empty intersections and out-of-range
+holds are rejected without changing either constraint set. Cartesian starts
+outside the effective intervals are rejected, never clipped. FK still describes
+the supplied state. `set_held_positions()` retains current motion bounds, while
+`configure()` resets both motion constraint sets.
+
 `compute_multi_frame_inverse_kinematics(targets={frame: (position, quaternion)},
 warm_start=q)` solves all named frames together using one stacked residual and
 Jacobian. Quaternions use wxyz order. Unnamed frames are free. The return value is
@@ -33,6 +43,11 @@ joint must belong to exactly one side. Positive weights penalize squared joint
 displacement in SI coordinates; higher weights prefer less motion and are
 independent of speed limits. Invalid updates leave the previous configuration
 intact. `weights=None` selects unit weights.
+At a position bound, the damped least-squares step is re-solved without joints
+whose proposed step points outside the feasible interval. Available redundant
+joints can then compensate; clipping an unconstrained step alone can stall even
+on reachable targets. Each iteration makes at most one additional solve per
+coordinate, and every line-search candidate remains within the effective bounds.
 Mission can use its Cartesian IK samples with Lula's resident c-space trajectory
 generator. Unreachable targets return failure; iteration and line-search counts
 are bounded. A successful IK result is a kinematic result, not a collision or

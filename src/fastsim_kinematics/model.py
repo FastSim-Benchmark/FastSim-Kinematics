@@ -34,6 +34,7 @@ class CapturedKinematics:
             raise TypeError("fixed_coordinates must be a bool")
         self.fixed_coordinates = fixed_coordinates
         self.held_positions: dict[str, float] = {}
+        self.position_bounds: dict[str, tuple[float, float]] = {}
         if not active or len(set(active)) != len(active):
             raise ValueError("active joint names must be nonempty and unique")
         self.links = tuple(link.attrib["name"] for link in root.findall("link"))
@@ -153,6 +154,7 @@ class CapturedKinematics:
         self.active, self.locks = active, dict(locks)
         self.weights = weights
         self.held_positions = {}
+        self.position_bounds = {}
         self.seeds = []
 
     def set_held_positions(self, positions: Mapping[str, float]) -> None:
@@ -161,14 +163,48 @@ class CapturedKinematics:
         Values are captured by the caller once at the motion boundary. An empty
         mapping releases all motion holds. Invalid updates preserve prior state.
         """
-        positions = dict(positions)
+        self.set_motion_constraints(held_positions=positions, position_bounds=self.position_bounds)
+
+    @property
+    def effective_bounds(self) -> dict[str, tuple[float, float]]:
+        """Return a snapshot of construction bounds narrowed for this motion."""
+        return {**self.bounds, **self.position_bounds}
+
+    def set_motion_constraints(
+        self, *, held_positions: Mapping[str, float],
+        position_bounds: Mapping[str, tuple[float, float]],
+    ) -> None:
+        """Atomically replace motion holds and narrower position intervals.
+
+        Empty bounds restore the URDF intervals. Empty holds release the joints.
+        FK continues to describe measured coordinates without projecting them.
+        Invalid updates retain both previous mappings and the existing seeds.
+        """
+        positions = dict(held_positions)
+        supplied = dict(position_bounds)
+        if set(supplied) - set(self.active):
+            raise ValueError("position bounds must name model coordinates")
+        narrowed = {}
+        for name, interval in supplied.items():
+            if (not isinstance(interval, (tuple, list)) or len(interval) != 2
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                           or not self.np.isfinite(v) for v in interval)
+                    or interval[0] > interval[1]):
+                raise ValueError(f"invalid position bounds: {name}")
+            lower = max(float(interval[0]), self.bounds[name][0])
+            upper = min(float(interval[1]), self.bounds[name][1])
+            if lower > upper:
+                raise ValueError(f"empty position bounds intersection: {name}")
+            narrowed[name] = (lower, upper)
+        effective = {**self.bounds, **narrowed}
         if set(positions) - set(self.active):
             raise ValueError("held positions must name model coordinates")
         for name, value in positions.items():
             if (isinstance(value, bool) or not self.np.isfinite(value)
-                    or not self.bounds[name][0] <= value <= self.bounds[name][1]):
+                    or not effective[name][0] <= value <= effective[name][1]):
                 raise ValueError(f"invalid held coordinate: {name}")
         self.held_positions = positions
+        self.position_bounds = narrowed
         self.seeds = []
 
     def rotation(self, axis: Any, angle: float) -> Any:
@@ -317,8 +353,9 @@ class CapturedKinematics:
         for tolerance in (position_tolerance, orientation_tolerance):
             if tolerance is not None and (not np.isfinite(tolerance) or tolerance <= 0):
                 raise ValueError("IK tolerances must be finite and positive")
-        lower = np.asarray([self.bounds[n][0] for n in self.active])
-        upper = np.asarray([self.bounds[n][1] for n in self.active])
+        effective = self.effective_bounds
+        lower = np.asarray([effective[n][0] for n in self.active])
+        upper = np.asarray([effective[n][1] for n in self.active])
         inverse_weights = np.asarray([1.0 / self.weights[name] for name in self.active])
         for name, value in self.held_positions.items():
             index = self.active.index(name)
@@ -350,10 +387,19 @@ class CapturedKinematics:
                     best, best_cost = q.copy(), cost
                 if accepted:
                     return q, True
-                weighted_transpose = inverse_weights[:, None] * jac.T
-                delta = weighted_transpose @ np.linalg.solve(
-                    jac @ weighted_transpose + 1.0e-5 * np.eye(len(error)), error,
-                )
+                # Re-solve on the feasible tangent space. Simply clipping an
+                # unconstrained step lets saturated, cheap coordinates absorb
+                # the residual while available redundant coordinates barely move.
+                step_weights = inverse_weights.copy()
+                for _bound_pass in range(len(self.active) + 1):
+                    weighted_transpose = step_weights[:, None] * jac.T
+                    delta = weighted_transpose @ np.linalg.solve(
+                        jac @ weighted_transpose + 1.0e-5 * np.eye(len(error)), error,
+                    )
+                    outward = (((q <= lower) & (delta < 0)) | ((q >= upper) & (delta > 0))) & (step_weights > 0)
+                    if not np.any(outward):
+                        break
+                    step_weights[outward] = 0.0
                 delta *= min(1.0, 0.2 / max(float(np.max(np.abs(delta))), 1.0e-12))
                 improved = False
                 for factor in (1.0, 0.5, 0.25, 0.125, 0.0625):
@@ -406,6 +452,9 @@ class CapturedKinematics:
             raise ValueError("Cartesian start must contain finite ordered model coordinates")
         if any(start[self.active.index(name)] != value for name, value in self.held_positions.items()):
             raise ValueError("Cartesian start violates captured joint holds")
+        if any(not self.effective_bounds[name][0] <= value <= self.effective_bounds[name][1]
+               for name, value in zip(self.active, start, strict=True)):
+            raise ValueError("Cartesian start violates effective position bounds")
         prepared, count = {}, 2
         for frame, (goal_position, goal_orientation) in goal_poses.items():
             start_position, start_orientation = start_poses[frame]
