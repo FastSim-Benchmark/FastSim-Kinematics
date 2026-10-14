@@ -26,6 +26,50 @@ IK 与笛卡尔路径使用相同的有效范围，`effective_bounds` 返回独�
 Lula 关节轨迹生成器。不可达目标明确返回失败，迭代和线搜索次数都有上限。
 IK 成功只表示运动学收敛，不表示碰撞或物理稳定性验收通过。
 
+`PointClosureProjector`（0.1.3）求解由
+`PointClosure(name, frame_a, frame_b, anchor_a_m, anchor_b_m)` 描述的非线性机构。
+每个约束要求两个连杆局部锚点重合，不附加相对姿态目标。提供一个保留全部独立坐标
+的专用 `CapturedKinematics`，以及需要求解的被动关节名：
+
+```python
+from fastsim_kinematics import CapturedKinematics, PointClosure, PointClosureProjector
+
+kinematics = CapturedKinematics("robot.urdf", coordinate_names, {}, fixed_coordinates=True)
+projector = PointClosureProjector(kinematics, closures, passive_joints)
+result = projector.project(measured_positions, {"actuator": candidate_position})
+if not result.success:
+    raise RuntimeError(result.status)
+candidate_positions = result.positions
+```
+
+`measured_positions` 必须完整包含每个独立坐标且不含其他坐标；目标仅能指定非被动轴。
+其余独立坐标保留实测值，全部被动坐标联合求解。结果包含完整独立坐标映射、迭代数、
+以米为单位的最大锚点残差和被动雅可比的最小奇异值。候选小步之间将上次成功的完整
+映射作为下一次测量种子，沿附近的实测分支继续求解，不切换到其他 IK 种子。
+mimic 坐标仍按 URDF 公式计算，包括多级 follower 链。输入、被动关节名和返回坐标
+仅使用独立轴；mimic follower 不能作为目标或被动变量。调用方选择闭环连通分量
+及其独立被动坐标。
+
+投影器在构造时固定完整坐标的名称和顺序。之后改变活动坐标分区或坐标顺序将抛出
+`ValueError`；每次请求仍会重新检查运动限位和保持值。使用专用且设置
+`fixed_coordinates=True` 的模型可阻止通过 `configure()` 改变布局。
+
+默认参数为 `position_tolerance_m=1e-6`、`seed_tolerance_m=1e-4`、
+`max_iterations=80`、`max_passive_displacement=0.1`、
+`singular_value_tolerance=1e-8`。每个被动坐标相对输入种子的位移均受约束；单位依其
+URDF 类型为弧度或米。每次迭代最多尝试十二个线搜索候选。未知或缺失坐标、非法闭环、
+非有限输入和被动轴目标抛出 `ValueError`。种子不一致、关节限位、奇异、分支位移超界
+和未收敛返回 `success=False`、明确的 `status` 及 `positions=None`；尚未计算的
+诊断为 `None`。不裁剪候选，不接受部分结果。模型保持值及有效运动限位始终有效且不被
+修改；被动关节不能同时锁定。有效运动限位约束被求解的被动坐标及显式目标。
+其他固定坐标保留输入的实测 FK 状态，即使实测值处于其运动限位之外；其运动放行由
+调用方负责。不裁剪任何测量值来使闭环请求通过。
+
+实测种子可能有少量物理闭环残差。投影会明确修正该残差，碰撞调用方必须对这次修正
+引起的几何变化设置误差界，不能静默替换真实物理状态。采样候选配置求解成功不证明
+连续扫掠净空、执行器跟踪或接触稳定性。细分、保守几何及状态误差界、碰撞检查和
+重新读取物理状态由调用方负责。
+
 固定操作模型使用 `fixed_coordinates=True` 和完整、有序的求解坐标构造。
 `set_held_positions({joint: captured_position})` 替换运动锁定，`{}` 释放锁定，均不会
 移除关节坐标。FK 始终反映输入的测量状态，IK 遵守锁定值；笛卡尔路径拒绝与锁定值

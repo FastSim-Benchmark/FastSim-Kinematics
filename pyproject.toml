@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim-kinematics"
-version = "0.1.2"
+version = "0.1.3"
 description = "Simulator-independent URDF kinematics with captured joint locks"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3"]
