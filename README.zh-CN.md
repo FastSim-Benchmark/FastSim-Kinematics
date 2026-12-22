@@ -1,5 +1,7 @@
 # FastSim Kinematics
 
+Licensed under the MIT License. See LICENSE.
+
 `set_motion_constraints(held_positions=..., position_bounds=...)` 原子替换本次
 运动的保持值和位置区间。位置区间与 URDF 构造限位取交集；空区间映射恢复构造限位。
 IK 与笛卡尔路径使用相同的有效范围，`effective_bounds` 返回独立快照。
