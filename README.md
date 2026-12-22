@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+Licensed under the MIT License. See LICENSE.
+
 Simulator-independent URDF FK and bounded damped-least-squares IK. The URDF
 topology is parsed once. `apply_locks()` replaces the explicit independent
 locked-joint values without reconstructing the model. Mimic coordinates follow
